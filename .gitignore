@@ -1,0 +1,25 @@
+# Build artifacts & app bundles
+build/
+.build/
+*.app/
+*.app
+*.iconset/
+*.icns
+DerivedData/
+
+# Logs & temporary files
+*.log
+*.tmp
+*.swp
+*.swo
+*~
+
+# macOS & IDE metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+.swiftpm/
+.vscode/
+.idea/
+*.xcodeproj/
+*.xcworkspace/

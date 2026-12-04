@@ -1,0 +1,50 @@
+<svg viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bgA" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#2b1242"/>
+      <stop offset="52%" stop-color="#170b26"/>
+      <stop offset="100%" stop-color="#0f071a"/>
+    </linearGradient>
+    <radialGradient id="glowA" cx="76%" cy="22%" r="68%">
+      <stop offset="0%" stop-color="#f472b6" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#a855f7" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="neGradA" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fbcfe8"/>
+      <stop offset="38%" stop-color="#f472b6"/>
+      <stop offset="75%" stop-color="#c084fc"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="barGradA" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f472b6"/>
+      <stop offset="55%" stop-color="#c084fc"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="rimA" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f9a8d4" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#c084fc" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0.45"/>
+    </linearGradient>
+    <filter id="softGlowA" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="3.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <rect x="4" y="4" width="112" height="112" rx="26" fill="url(#bgA)"/>
+  <rect x="4" y="4" width="112" height="112" rx="26" fill="url(#glowA)"/>
+  <rect x="5" y="5" width="110" height="110" rx="25" fill="none" stroke="url(#rimA)" stroke-width="1.6"/>
+  <!-- Atomic number 10 -->
+  <text x="18" y="29" fill="#e9d5ff" fill-opacity="0.82" font-family="-apple-system,SF Pro Rounded,sans-serif" font-size="14" font-weight="700" letter-spacing="0.4">10</text>
+  <!-- Subtle sparkle top-right -->
+  <path d="M96 19 L97.8 24.2 L103 26 L97.8 27.8 L96 33 L94.2 27.8 L89 26 L94.2 24.2 Z" fill="#f9a8d4" fill-opacity="0.85"/>
+  <!-- Element Ne -->
+  <text x="60" y="75" text-anchor="middle" fill="url(#neGradA)" filter="url(#softGlowA)" font-family="-apple-system,SF Pro Rounded,Helvetica Neue,sans-serif" font-size="47" font-weight="800" letter-spacing="-1.5">Ne</text>
+  <!-- Neon Progress Bar at bottom -->
+  <rect x="20" y="92" width="80" height="8" rx="4" fill="#ffffff" fill-opacity="0.11"/>
+  <rect x="20" y="92" width="60" height="8" rx="4" fill="url(#barGradA)" filter="url(#softGlowA)"/>
+  <circle cx="80" cy="96" r="2.2" fill="#fdf4ff" fill-opacity="0.9"/>
+</svg>
