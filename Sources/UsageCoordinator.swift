@@ -3,19 +3,37 @@ import Foundation
 
 @MainActor
 final class UsageCoordinator {
-    private let registry: ProviderRegistry
-    private let menuBar: MenuBarManager
-    private let touchBar: TouchBarManager
+    nonisolated static let startupRefreshDelay: TimeInterval = 90
 
+    private let registry: ProviderRegistry
+    private let menuBar: MenuBarManager?
+    private let touchBar: TouchBarManager?
+    private let settings: SettingsStore
+    private let startupDelay: TimeInterval
+
+    private var startupRefreshWorkItem: DispatchWorkItem?
+    private var startupRefreshGeneration: UInt64 = 0
     private var refreshTimer: Timer?
     private var uiTickTimer: Timer?
     private var lastAttemptAt: Date?
     private var isSleepingOrLocked: Bool = false
 
-    init(registry: ProviderRegistry, menuBar: MenuBarManager, touchBar: TouchBarManager) {
+    var hasPendingStartupRefresh: Bool {
+        startupRefreshWorkItem != nil
+    }
+
+    init(
+        registry: ProviderRegistry,
+        menuBar: MenuBarManager?,
+        touchBar: TouchBarManager?,
+        startupRefreshDelay: TimeInterval = UsageCoordinator.startupRefreshDelay,
+        settings: SettingsStore = .shared
+    ) {
         self.registry = registry
         self.menuBar = menuBar
         self.touchBar = touchBar
+        self.startupDelay = max(0, startupRefreshDelay)
+        self.settings = settings
         bindCallbacks()
         registerWorkspaceObservers()
     }
@@ -25,10 +43,11 @@ final class UsageCoordinator {
         scheduleRefreshTimer()
         startUITickTimer()
         pushStateToUI()
-        triggerRefreshAll(reason: "startup")
+        scheduleStartupRefresh()
     }
 
     func stop() {
+        cancelPendingStartupRefresh(reason: "stop")
         refreshTimer?.invalidate()
         refreshTimer = nil
         uiTickTimer?.invalidate()
@@ -54,30 +73,31 @@ final class UsageCoordinator {
             self?.pushStateToUI()
         }
 
-        menuBar.onPopoverWillShow = { [weak self] in
+        menuBar?.onPopoverWillShow = { [weak self] in
             self?.registry.refreshCachedStatuses()
         }
 
-        menuBar.popoverViewController.onRequestRefresh = { [weak self] in
+        menuBar?.popoverViewController.onRequestRefresh = { [weak self] in
             self?.triggerSelectedRefresh(reason: "popover-manual")
         }
 
-        menuBar.popoverViewController.onChangeInterval = { [weak self] interval in
-            SettingsStore.shared.refreshInterval = interval
-            self?.scheduleRefreshTimer()
-            self?.pushStateToUI()
+        menuBar?.popoverViewController.onChangeInterval = { [weak self] interval in
+            guard let self else { return }
+            self.settings.refreshInterval = interval
+            self.scheduleRefreshTimer()
+            self.pushStateToUI()
         }
 
-        menuBar.popoverViewController.onToggleLaunchAtLogin = { enabled in
+        menuBar?.popoverViewController.onToggleLaunchAtLogin = { enabled in
             LaunchAgentManager.setEnabled(enabled)
         }
 
-        menuBar.popoverViewController.onRequestQuit = {
+        menuBar?.popoverViewController.onRequestQuit = {
             AppLogger.shared.info("User clicked Quit from popover")
             NSApp.terminate(nil)
         }
 
-        touchBar.onRequestRefresh = { [weak self] in
+        touchBar?.onRequestRefresh = { [weak self] in
             self?.triggerPrimaryRefresh(reason: "touchbar-manual")
         }
     }
@@ -113,6 +133,7 @@ final class UsageCoordinator {
     @objc private func handlePauseNotification(_ notification: Notification) {
         guard !isSleepingOrLocked else { return }
         isSleepingOrLocked = true
+        cancelPendingStartupRefresh(reason: notification.name.rawValue)
         refreshTimer?.invalidate()
         refreshTimer = nil
         AppLogger.shared.info("Paused auto-refresh due to \(notification.name.rawValue)")
@@ -126,7 +147,7 @@ final class UsageCoordinator {
         pushStateToUI()
 
         guard wasPaused,
-              let interval = SettingsStore.shared.refreshInterval.timeInterval else {
+              let interval = settings.refreshInterval.timeInterval else {
             return
         }
         let elapsed = lastAttemptAt.map { Date().timeIntervalSince($0) } ?? interval
@@ -135,11 +156,47 @@ final class UsageCoordinator {
         }
     }
 
+    private func scheduleStartupRefresh() {
+        cancelPendingStartupRefresh(reason: nil)
+        startupRefreshGeneration &+= 1
+        let generation = startupRefreshGeneration
+        let delay = startupDelay
+
+        AppLogger.shared.info("Scheduled initial startup refresh in \(Int(delay.rounded()))s")
+        let item = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.startupRefreshGeneration == generation,
+                      self.startupRefreshWorkItem != nil else {
+                    return
+                }
+                self.startupRefreshWorkItem = nil
+                guard !self.isSleepingOrLocked else {
+                    AppLogger.shared.info("Skipped delayed startup refresh because system/screen is sleeping")
+                    return
+                }
+                self.triggerRefreshAll(reason: "startup")
+            }
+        }
+        startupRefreshWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func cancelPendingStartupRefresh(reason: String?) {
+        guard let item = startupRefreshWorkItem else { return }
+        startupRefreshGeneration &+= 1
+        item.cancel()
+        startupRefreshWorkItem = nil
+        if let reason {
+            AppLogger.shared.info("Cancelled pending startup refresh (reason=\(reason))")
+        }
+    }
+
     private func scheduleRefreshTimer() {
         refreshTimer?.invalidate()
         refreshTimer = nil
         guard !isSleepingOrLocked,
-              let interval = SettingsStore.shared.refreshInterval.timeInterval else {
+              let interval = settings.refreshInterval.timeInterval else {
             return
         }
         refreshTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
@@ -155,18 +212,20 @@ final class UsageCoordinator {
             Task { @MainActor [weak self] in
                 guard let self, !self.isSleepingOrLocked else { return }
                 let now = Date()
-                self.menuBar.refreshRelativeTimestamps()
-                self.touchBar.update(summary: self.registry.primarySummary(now: now))
+                self.menuBar?.refreshRelativeTimestamps()
+                self.touchBar?.update(summary: self.registry.primarySummary(now: now))
             }
         }
     }
 
     func triggerRefreshAll(reason: String) {
+        cancelPendingStartupRefresh(reason: reason)
         lastAttemptAt = Date()
         registry.refreshAll(reason: reason)
     }
 
     func triggerSelectedRefresh(reason: String) {
+        cancelPendingStartupRefresh(reason: reason)
         lastAttemptAt = Date()
         if let selected = registry.selectedProvider {
             selected.refresh(reason: reason)
@@ -176,6 +235,7 @@ final class UsageCoordinator {
     }
 
     func triggerPrimaryRefresh(reason: String) {
+        cancelPendingStartupRefresh(reason: reason)
         lastAttemptAt = Date()
         if let primary = registry.primaryProvider {
             primary.refresh(reason: reason)
@@ -187,7 +247,7 @@ final class UsageCoordinator {
     private func pushStateToUI() {
         let now = Date()
         let summary = registry.primarySummary(now: now)
-        menuBar.update(primarySummary: summary, now: now)
-        touchBar.update(summary: summary)
+        menuBar?.update(primarySummary: summary, now: now)
+        touchBar?.update(summary: summary)
     }
 }

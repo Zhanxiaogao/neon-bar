@@ -28,6 +28,9 @@ final class MockUsageProvider: UsageProvider {
     var primaryCountdown: String?
     var pillTag: String
     var onStateChanged: (() -> Void)?
+    var refreshReasons: [String] = []
+    var startCount: Int = 0
+    var stopCount: Int = 0
 
     init(
         id: String,
@@ -48,7 +51,12 @@ final class MockUsageProvider: UsageProvider {
         self.supportsCLIUpdate = supportsCLIUpdate
     }
 
-    func refresh(reason: String) {}
+    func start() { startCount += 1 }
+    func stop() { stopCount += 1 }
+
+    func refresh(reason: String) {
+        refreshReasons.append(reason)
+    }
 
     func makeSummary(now: Date) -> ProviderSummary {
         let tone = primaryPercent.map { QuotaTone.from(percent: $0) } ?? .normal
@@ -565,6 +573,12 @@ enum NeonBarTestsRunner {
 
         // 15. Refresh countdown formatting, epoch-zero handling & card header layout tests
         runCountdownAndCardLayoutTests(fixedNow: fixedNow)
+
+        // 16. UsageCoordinator 90s startup delay, stop() cancellation & manual refresh override tests
+        runUsageCoordinatorStartupDelayTests()
+
+        // 17. AgyRunner preflight, `agy usage --json`, auth/network/timeout no-PTY fallback & snapshot preservation tests
+        runAgyRunnerGuardrailTests(fixedNow: fixedNow)
     }
 
     @MainActor
@@ -846,6 +860,31 @@ enum NeonBarTestsRunner {
         expect(updateEnv["ORCA_SESSION_ID"] == nil, "disableAutoUpdate: false strips ORCA_* env vars")
         expect(updateEnv["ANTIGRAVITY_TRACE"] == nil, "disableAutoUpdate: false strips ANTIGRAVITY_* env vars")
         expect(updateEnv["CUSTOM_KEEP"] == "ok", "disableAutoUpdate: false preserves unrelated env vars")
+
+        // 14d. Browser-launch suppression env vars are injected by default for all background agy calls
+        expect(usageEnv["SSH_CONNECTION"] == "1", "buildEnvironment sets SSH_CONNECTION=1 to suppress agy browser OAuth launch")
+        expect(usageEnv["NO_BROWSER"] == "1", "buildEnvironment sets NO_BROWSER=1")
+        expect(usageEnv["BROWSER"] == "/usr/bin/false", "buildEnvironment sets BROWSER=/usr/bin/false")
+        expect(updateEnv["SSH_CONNECTION"] == "1", "agy update env also suppresses browser launch")
+
+        // 14e. Fallback local proxy injection respects explicit env proxies
+        let fallbackEnv = AgyRunner.shared.buildEnvironment(
+            disableAutoUpdate: true,
+            fallbackProxyURL: "http://127.0.0.1:7890",
+            baseEnvironment: [:]
+        )
+        expect(fallbackEnv["HTTPS_PROXY"] == "http://127.0.0.1:7890", "Fallback proxy sets HTTPS_PROXY when unset")
+        expect(fallbackEnv["HTTP_PROXY"] == "http://127.0.0.1:7890", "Fallback proxy sets HTTP_PROXY when unset")
+
+        let explicitProxyEnv = AgyRunner.shared.buildEnvironment(
+            disableAutoUpdate: true,
+            fallbackProxyURL: "http://127.0.0.1:7890",
+            baseEnvironment: ["HTTPS_PROXY": "http://127.0.0.1:8888"]
+        )
+        expect(
+            explicitProxyEnv["HTTPS_PROXY"] == "http://127.0.0.1:8888",
+            "Fallback proxy never overwrites explicit HTTPS_PROXY"
+        )
     }
 
     @MainActor
@@ -963,5 +1002,389 @@ enum NeonBarTestsRunner {
             .arrangedSubviews.first?
             .subviews.compactMap { $0 as? NSTextField } ?? []
         expect(headerLabels.map(\.stringValue) == ["Gemini 模型组"], "Section card header only renders title without subtitle")
+    }
+
+    @MainActor
+    static func pumpMainRunLoop(for seconds: TimeInterval) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    @MainActor
+    static func runUsageCoordinatorStartupDelayTests() {
+        expect(UsageCoordinator.startupRefreshDelay == 90, "Default startup refresh delay is 90 seconds")
+
+        let suiteName = "com.yuyu.neonbar.coordinator.tests.\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+        let testSettings = SettingsStore(defaults: testDefaults)
+        testSettings.refreshInterval = .fifteenMinutes
+
+        // 16a. start() does NOT refresh immediately; triggers startup refresh only after delay elapses
+        let p1 = MockUsageProvider(id: "antigravity", displayName: "Antigravity", productIconName: "agy_glyph_128.png", primaryPercent: 80)
+        let reg1 = ProviderRegistry(providers: [p1], defaults: testDefaults)
+        let coord1 = UsageCoordinator(
+            registry: reg1,
+            menuBar: nil,
+            touchBar: nil,
+            startupRefreshDelay: 0.12,
+            settings: testSettings
+        )
+        coord1.start()
+        expect(p1.startCount == 1, "start() calls provider.start()")
+        expect(p1.refreshReasons.isEmpty, "start() does NOT trigger immediate startup refresh")
+        expect(coord1.hasPendingStartupRefresh, "start() schedules pending startup refresh")
+
+        pumpMainRunLoop(for: 0.22)
+        expect(p1.refreshReasons == ["startup"], "Delayed startup refresh fires once after startupRefreshDelay")
+        expect(!coord1.hasPendingStartupRefresh, "Pending startup refresh cleared after firing")
+        coord1.stop()
+
+        // 16b. stop() cancels pending startup refresh so it never fires
+        let p2 = MockUsageProvider(id: "antigravity", displayName: "Antigravity", productIconName: "agy_glyph_128.png", primaryPercent: 80)
+        let reg2 = ProviderRegistry(providers: [p2], defaults: testDefaults)
+        let coord2 = UsageCoordinator(
+            registry: reg2,
+            menuBar: nil,
+            touchBar: nil,
+            startupRefreshDelay: 0.12,
+            settings: testSettings
+        )
+        coord2.start()
+        expect(coord2.hasPendingStartupRefresh, "Pending startup refresh scheduled before stop()")
+        coord2.stop()
+        expect(!coord2.hasPendingStartupRefresh, "stop() cancels pending startup refresh immediately")
+        expect(p2.stopCount == 1, "stop() stops registered providers")
+
+        pumpMainRunLoop(for: 0.22)
+        expect(p2.refreshReasons.isEmpty, "Cancelled startup refresh never fires after stop()")
+
+        // 16c. Manual popover refresh runs immediately during countdown and cancels pending startup refresh
+        let p3 = MockUsageProvider(id: "antigravity", displayName: "Antigravity", productIconName: "agy_glyph_128.png", primaryPercent: 80)
+        let reg3 = ProviderRegistry(providers: [p3], defaults: testDefaults)
+        let coord3 = UsageCoordinator(
+            registry: reg3,
+            menuBar: nil,
+            touchBar: nil,
+            startupRefreshDelay: 0.15,
+            settings: testSettings
+        )
+        coord3.start()
+        expect(p3.refreshReasons.isEmpty, "No immediate refresh before manual click")
+        expect(coord3.hasPendingStartupRefresh, "Pending startup refresh active before manual click")
+
+        coord3.triggerSelectedRefresh(reason: "popover-manual")
+        expect(p3.refreshReasons == ["popover-manual"], "Manual popover refresh runs immediately without waiting 90s")
+        expect(!coord3.hasPendingStartupRefresh, "Manual popover refresh cancels pending startup refresh")
+
+        pumpMainRunLoop(for: 0.25)
+        expect(p3.refreshReasons == ["popover-manual"], "Pending startup refresh does NOT duplicate after manual popover refresh")
+        coord3.stop()
+
+        // 16d. Manual Touch Bar refresh also runs immediately and cancels pending startup refresh
+        let p4 = MockUsageProvider(id: "antigravity", displayName: "Antigravity", productIconName: "agy_glyph_128.png", primaryPercent: 80)
+        let reg4 = ProviderRegistry(providers: [p4], defaults: testDefaults)
+        let coord4 = UsageCoordinator(
+            registry: reg4,
+            menuBar: nil,
+            touchBar: nil,
+            startupRefreshDelay: 0.15,
+            settings: testSettings
+        )
+        coord4.start()
+        coord4.triggerPrimaryRefresh(reason: "touchbar-manual")
+        expect(p4.refreshReasons == ["touchbar-manual"], "Touch Bar manual refresh runs immediately")
+        expect(!coord4.hasPendingStartupRefresh, "Touch Bar manual refresh cancels pending startup refresh")
+
+        pumpMainRunLoop(for: 0.25)
+        expect(p4.refreshReasons == ["touchbar-manual"], "Pending startup refresh does NOT duplicate after Touch Bar manual refresh")
+        coord4.stop()
+    }
+
+    private final class SyncFetchRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _processCalls: [[String]] = []
+        private var _processEnvs: [[String: String]] = []
+        private var _ptyCalls: Int = 0
+
+        func recordProcess(args: [String], env: [String: String]) {
+            lock.lock()
+            _processCalls.append(args)
+            _processEnvs.append(env)
+            lock.unlock()
+        }
+
+        func recordPTY() {
+            lock.lock()
+            _ptyCalls += 1
+            lock.unlock()
+        }
+
+        var processCalls: [[String]] {
+            lock.lock(); defer { lock.unlock() }
+            return _processCalls
+        }
+
+        var processEnvs: [[String: String]] {
+            lock.lock(); defer { lock.unlock() }
+            return _processEnvs
+        }
+
+        var ptyCalls: Int {
+            lock.lock(); defer { lock.unlock() }
+            return _ptyCalls
+        }
+    }
+
+    private final class SyncFetchResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: Result<UsageSnapshot, Error>?
+
+        func set(_ value: Result<UsageSnapshot, Error>) {
+            lock.lock()
+            result = value
+            lock.unlock()
+        }
+
+        func get() -> Result<UsageSnapshot, Error>? {
+            lock.lock()
+            defer { lock.unlock() }
+            return result
+        }
+    }
+
+    static func runSyncFetch(_ runner: AgyRunner) -> Result<UsageSnapshot, Error> {
+        let sem = DispatchSemaphore(value: 0)
+        let box = SyncFetchResultBox()
+        runner.fetchUsage { result in
+            box.set(result)
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 5.0)
+        return box.get() ?? .failure(AgyRunnerError.timedOut(5))
+    }
+
+    @MainActor
+    static func runAgyRunnerGuardrailTests(fixedNow: Date) {
+        // 17a. Network preflight HTTP status rules (strict 204 for generate_204 to reject captive portals)
+        let generate204 = URL(string: "https://www.gstatic.com/generate_204")!
+        let cloudCode = URL(string: "https://daily-cloudcode-pa.googleapis.com")!
+        expect(AgyRunner.isReachablePreflightResponse(statusCode: 204, url: generate204), "generate_204 HTTP 204 is reachable")
+        expect(!AgyRunner.isReachablePreflightResponse(statusCode: 200, url: generate204), "generate_204 HTTP 200 captive portal is rejected")
+        expect(!AgyRunner.isReachablePreflightResponse(statusCode: 302, url: generate204), "generate_204 HTTP 302 redirect is rejected")
+        expect(AgyRunner.isReachablePreflightResponse(statusCode: 404, url: cloudCode), "cloudcode endpoint HTTP 404 indicates server reachable")
+        expect(!AgyRunner.isReachablePreflightResponse(statusCode: 503, url: cloudCode), "cloudcode endpoint HTTP 503 is not reachable")
+
+        // 17b. Network preflight failure skips spawning agy completely and preserves existing snapshot
+        let offlineRec = SyncFetchRecorder()
+        let offlineRunner = AgyRunner(
+            agyPathProvider: { "/fake/bin/agy" },
+            executableExists: { _ in true },
+            networkPreflight: { .failure(AgyRunnerError.networkUnavailable("offline")) },
+            processExecutor: { _, args, _, env, _ in
+                offlineRec.recordProcess(args: args, env: env)
+                return AgyRunner.ProcessResult(exitCode: 0, stdout: "", stderr: "")
+            },
+            ptyExecutor: { _, _, _, _ in
+                offlineRec.recordPTY()
+                return ""
+            },
+            enableBrainCleanup: false
+        )
+        let offlineResult = runSyncFetch(offlineRunner)
+        if case .failure(let err) = offlineResult, let runnerErr = err as? AgyRunnerError {
+            if case .networkUnavailable = runnerErr {
+                expect(runnerErr.localizedDescription == "网络未就绪，已跳过本次刷新", "Offline preflight returns clear Chinese skip message")
+            } else {
+                expect(false, "Expected .networkUnavailable, got \(runnerErr)")
+            }
+        } else {
+            expect(false, "Expected failure on offline preflight, got \(offlineResult)")
+        }
+        expect(offlineRec.processCalls.isEmpty, "Offline preflight MUST NOT spawn agy process")
+        expect(offlineRec.ptyCalls == 0, "Offline preflight MUST NOT enter PTY fallback")
+
+        // Verify AntigravityProvider preserves previous snapshot when preflight skips refresh
+        let existingSnapshot = UsageSnapshot(
+            gemini5h: QuotaBucket(id: "gemini-5h", name: "Five Hour Limit Remaining", window: .fiveHour, remainingPercent: 77.5, resetTime: nil),
+            geminiWeekly: nil,
+            claudeWeekly: nil,
+            claude5h: nil,
+            fetchedAt: fixedNow,
+            source: "json"
+        )
+        var usageAttempt = 0
+        let guardedProvider = AntigravityProvider(
+            fetchVersion: { _, cb in cb("v1.5.31") },
+            fetchRemoteLatestVersion: { cb in cb(.success("1.5.31")) },
+            fetchUsage: { cb in
+                usageAttempt += 1
+                if usageAttempt == 1 {
+                    cb(.success(existingSnapshot))
+                } else {
+                    cb(.failure(AgyRunnerError.networkUnavailable("offline")))
+                }
+            },
+            logInfo: { _ in }
+        )
+        guardedProvider.refresh(reason: "initial")
+        expect(guardedProvider.currentSnapshot == existingSnapshot, "Initial snapshot stored on provider")
+        guardedProvider.refresh(reason: "offline-retry")
+        expect(guardedProvider.currentSnapshot == existingSnapshot, "Offline preflight failure preserves existing snapshot")
+        expect(guardedProvider.lastErrorMessage == "网络未就绪，已跳过本次刷新", "Offline preflight failure exposes clear error message")
+
+        // 17c. Primary `agy usage --json` happy path preserves remaining_fraction decimal precision & never touches PTY
+        let usageJSON = """
+        {"conversation_id":"","status":"SUCCESS","response":"Gemini Models\\tWeekly Limit Remaining\\t80%\\t2026-12-20T04:21:19Z\\nGemini Models\\tFive Hour Limit Remaining\\t82%\\t2026-12-15T05:51:57Z\\n","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.7957203984,"reset_time":"2026-12-20T04:21:19Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.8200107812,"reset_time":"2026-12-15T05:51:57Z"}]}]}}}
+        """
+        let okRec = SyncFetchRecorder()
+        let okRunner = AgyRunner(
+            agyPathProvider: { "/fake/bin/agy" },
+            executableExists: { _ in true },
+            networkPreflight: { .success(.localFallbackProxy("http://127.0.0.1:7890")) },
+            processExecutor: { _, args, _, env, _ in
+                okRec.recordProcess(args: args, env: env)
+                return AgyRunner.ProcessResult(exitCode: 0, stdout: usageJSON, stderr: "")
+            },
+            ptyExecutor: { _, _, _, _ in
+                okRec.recordPTY()
+                return ""
+            },
+            enableBrainCleanup: false
+        )
+        let okResult = runSyncFetch(okRunner)
+        if case .success(let snap) = okResult {
+            expectApprox(snap.gemini5h?.remainingPercent, 82.00, "agy usage --json preserves 5h decimal precision")
+            expectApprox(snap.geminiWeekly?.remainingPercent, 79.57, "agy usage --json preserves weekly decimal precision")
+        } else {
+            expect(false, "Expected success from agy usage --json, got \(okResult)")
+        }
+        expect(okRec.processCalls == [["usage", "--json"]], "Primary command invokes `agy usage --json`")
+        expect(okRec.processEnvs.first?["SSH_CONNECTION"] == "1", "Usage subprocess injects SSH_CONNECTION=1")
+        expect(okRec.processEnvs.first?["NO_BROWSER"] == "1", "Usage subprocess injects NO_BROWSER=1")
+        expect(okRec.processEnvs.first?["BROWSER"] == "/usr/bin/false", "Usage subprocess injects BROWSER=/usr/bin/false")
+        expect(okRec.processEnvs.first?["HTTPS_PROXY"] == "http://127.0.0.1:7890", "Fallback proxy passed to usage subprocess")
+        expect(okRec.ptyCalls == 0, "Healthy agy usage --json never calls PTY")
+
+        // 17d. Auth / OAuth error signatures return .authenticationRequired and NEVER trigger PTY fallback
+        let authPayloads: [(String, Int32, String, String)] = [
+            ("agy usage --json unauthenticated", 1, "", "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n"),
+            ("not logged into Antigravity", 1, "", "You are not logged into Antigravity."),
+            ("auth_required status", 1, "", "Silent sign-in failed; session requests fail with auth_required"),
+            ("consumerOAuth starting OAuth", 1, "", "consumerOAuth: starting OAuth flow"),
+            ("OAuth URL on stdout with exit 0", 0, "Authentication required. Please visit the URL to log in:\nhttps://accounts.google.com/o/oauth2/auth?client_id=test", "")
+        ]
+        for (label, exitCode, stdout, stderr) in authPayloads {
+            let authRec = SyncFetchRecorder()
+            let authRunner = AgyRunner(
+                agyPathProvider: { "/fake/bin/agy" },
+                executableExists: { _ in true },
+                networkPreflight: { .success(.directOrSystem) },
+                processExecutor: { _, args, _, env, _ in
+                    authRec.recordProcess(args: args, env: env)
+                    return AgyRunner.ProcessResult(exitCode: exitCode, stdout: stdout, stderr: stderr)
+                },
+                ptyExecutor: { _, _, _, _ in
+                    authRec.recordPTY()
+                    return ""
+                },
+                enableBrainCleanup: false
+            )
+            let res = runSyncFetch(authRunner)
+            if case .failure(let err) = res, let runnerErr = err as? AgyRunnerError,
+               case .authenticationRequired = runnerErr {
+                expect(
+                    runnerErr.localizedDescription == "Antigravity 未登录，请先在终端或 Orca 中完成登录",
+                    "[\(label)] returns clear login guidance"
+                )
+            } else {
+                expect(false, "[\(label)] expected .authenticationRequired, got \(res)")
+            }
+            expect(authRec.processCalls.count == 1, "[\(label)] does not retry secondary commands")
+            expect(authRec.ptyCalls == 0, "[\(label)] MUST NOT trigger PTY fallback")
+        }
+
+        // 17e. Runtime network failure & timeout NEVER trigger PTY fallback
+        let netRec = SyncFetchRecorder()
+        let netRunner = AgyRunner(
+            agyPathProvider: { "/fake/bin/agy" },
+            executableExists: { _ in true },
+            networkPreflight: { .success(.directOrSystem) },
+            processExecutor: { _, args, _, env, _ in
+                netRec.recordProcess(args: args, env: env)
+                return AgyRunner.ProcessResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "Error: retrieving quota summary: proxyconnect tcp: dial tcp 127.0.0.1:7890: connect: connection refused"
+                )
+            },
+            ptyExecutor: { _, _, _, _ in
+                netRec.recordPTY()
+                return ""
+            },
+            enableBrainCleanup: false
+        )
+        let netRes = runSyncFetch(netRunner)
+        if case .failure(let err) = netRes, let runnerErr = err as? AgyRunnerError, case .networkUnavailable = runnerErr {
+            expect(true, "Runtime proxy/network error classified as .networkUnavailable")
+        } else {
+            expect(false, "Expected .networkUnavailable for runtime proxy refusal, got \(netRes)")
+        }
+        expect(netRec.ptyCalls == 0, "Runtime network failure MUST NOT trigger PTY fallback")
+
+        let timeoutRec = SyncFetchRecorder()
+        let timeoutRunner = AgyRunner(
+            agyPathProvider: { "/fake/bin/agy" },
+            executableExists: { _ in true },
+            networkPreflight: { .success(.directOrSystem) },
+            processExecutor: { _, args, _, env, _ in
+                timeoutRec.recordProcess(args: args, env: env)
+                throw AgyRunnerError.timedOut(20)
+            },
+            ptyExecutor: { _, _, _, _ in
+                timeoutRec.recordPTY()
+                return ""
+            },
+            enableBrainCleanup: false
+        )
+        let timeoutRes = runSyncFetch(timeoutRunner)
+        if case .failure(let err) = timeoutRes, let runnerErr = err as? AgyRunnerError, case .timedOut = runnerErr {
+            expect(true, "Timeout error preserved without PTY retry")
+        } else {
+            expect(false, "Expected .timedOut, got \(timeoutRes)")
+        }
+        expect(timeoutRec.ptyCalls == 0, "Timeout MUST NOT trigger PTY fallback")
+
+        // 17f. Legacy agy without `usage` subcommand falls back to `-p /usage`, still blocking PTY on auth failure
+        let legacyRec = SyncFetchRecorder()
+        let legacyAuthRunner = AgyRunner(
+            agyPathProvider: { "/fake/bin/agy" },
+            executableExists: { _ in true },
+            networkPreflight: { .success(.directOrSystem) },
+            processExecutor: { _, args, _, env, _ in
+                legacyRec.recordProcess(args: args, env: env)
+                if args.first == "usage" {
+                    return AgyRunner.ProcessResult(exitCode: 1, stdout: "", stderr: "unknown subcommand: usage")
+                }
+                return AgyRunner.ProcessResult(
+                    exitCode: 1,
+                    stdout: "",
+                    stderr: "Authentication required. Please visit https://accounts.google.com/o/oauth2/auth"
+                )
+            },
+            ptyExecutor: { _, _, _, _ in
+                legacyRec.recordPTY()
+                return ""
+            },
+            enableBrainCleanup: false
+        )
+        let legacyAuthRes = runSyncFetch(legacyAuthRunner)
+        expect(legacyRec.processCalls.count == 2, "Legacy unknown subcommand retries -p /usage once")
+        expect(legacyRec.processCalls.last?.first == "-p", "Legacy fallback uses -p /usage")
+        if case .failure(let err) = legacyAuthRes, let runnerErr = err as? AgyRunnerError, case .authenticationRequired = runnerErr {
+            expect(true, "Legacy -p /usage auth failure classified as .authenticationRequired")
+        } else {
+            expect(false, "Expected .authenticationRequired from legacy -p /usage, got \(legacyAuthRes)")
+        }
+        expect(legacyRec.ptyCalls == 0, "Legacy -p /usage auth failure MUST NOT trigger PTY fallback")
     }
 }

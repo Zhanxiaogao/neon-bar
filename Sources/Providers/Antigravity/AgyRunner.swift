@@ -1,9 +1,11 @@
 import Darwin
 import Foundation
 
-enum AgyRunnerError: Error, LocalizedError {
+enum AgyRunnerError: Error, LocalizedError, Equatable, Sendable {
     case binaryNotFound(String)
     case alreadyRunning
+    case networkUnavailable(String?)
+    case authenticationRequired(String?)
     case spawnFailed(Int32)
     case timedOut(TimeInterval)
     case nonZeroExit(Int32, String)
@@ -14,6 +16,10 @@ enum AgyRunnerError: Error, LocalizedError {
             return "未找到 agy 可执行文件：\(path)"
         case .alreadyRunning:
             return "已有刷新任务正在执行"
+        case .networkUnavailable:
+            return "网络未就绪，已跳过本次刷新"
+        case .authenticationRequired:
+            return "Antigravity 未登录，请先在终端或 Orca 中完成登录"
         case .spawnFailed(let code):
             return "启动 agy 子进程失败 (errno=\(code))"
         case .timedOut(let sec):
@@ -25,14 +31,104 @@ enum AgyRunnerError: Error, LocalizedError {
     }
 }
 
+private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+private final class LockedResultBox<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T?
+
+    func set(_ newValue: T) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    func get() -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
 final class AgyRunner: @unchecked Sendable {
+    enum NetworkPreflightRoute: Equatable, Sendable {
+        case directOrSystem
+        case localFallbackProxy(String)
+
+        var fallbackProxyURL: String? {
+            if case .localFallbackProxy(let url) = self {
+                return url
+            }
+            return nil
+        }
+    }
+
+    struct ProcessResult: Equatable, Sendable {
+        let exitCode: Int32
+        let stdout: String
+        let stderr: String
+    }
+
+    typealias NetworkPreflightHandler = @Sendable () -> Result<NetworkPreflightRoute, Error>
+    typealias ProcessExecutor = @Sendable (
+        _ executable: String,
+        _ arguments: [String],
+        _ workingDirectory: String,
+        _ environment: [String: String],
+        _ timeout: TimeInterval
+    ) throws -> ProcessResult
+    typealias PTYExecutor = @Sendable (
+        _ executable: String,
+        _ workingDirectory: String,
+        _ environment: [String: String],
+        _ timeout: TimeInterval
+    ) throws -> String
+
     static let shared = AgyRunner()
+
+    static let defaultPreflightURL = URL(string: "https://www.gstatic.com/generate_204")!
+    static let localFallbackProxyURLString = "http://127.0.0.1:7890"
+    static let preflightPrimaryTimeout: TimeInterval = 3.5
+    static let preflightFallbackTimeout: TimeInterval = 2.5
 
     private let stateLock = NSLock()
     private var _isRunning = false
     private var _cachedVersion: String?
     private let workQueue = DispatchQueue(label: "com.yuyu.neonbar.runner", qos: .userInitiated)
     private let versionQueue = DispatchQueue(label: "com.yuyu.neonbar.version", qos: .userInitiated)
+
+    private let agyPathProvider: (@Sendable () -> String)?
+    private let executableExistsProvider: (@Sendable (String) -> Bool)?
+    private let networkPreflightHandler: NetworkPreflightHandler?
+    private let processExecutorHandler: ProcessExecutor?
+    private let ptyExecutorHandler: PTYExecutor?
+    private let enableBrainCleanup: Bool
+
+    init(
+        agyPathProvider: (@Sendable () -> String)? = nil,
+        executableExists: (@Sendable (String) -> Bool)? = nil,
+        networkPreflight: NetworkPreflightHandler? = nil,
+        processExecutor: ProcessExecutor? = nil,
+        ptyExecutor: PTYExecutor? = nil,
+        enableBrainCleanup: Bool = true
+    ) {
+        self.agyPathProvider = agyPathProvider
+        self.executableExistsProvider = executableExists
+        self.networkPreflightHandler = networkPreflight
+        self.processExecutorHandler = processExecutor
+        self.ptyExecutorHandler = ptyExecutor
+        self.enableBrainCleanup = enableBrainCleanup
+    }
 
     var isRunning: Bool {
         stateLock.lock()
@@ -41,6 +137,9 @@ final class AgyRunner: @unchecked Sendable {
     }
 
     var agyPath: String {
+        if let custom = agyPathProvider {
+            return custom()
+        }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let candidates = [
             "\(home)/bin/agy",
@@ -52,6 +151,13 @@ final class AgyRunner: @unchecked Sendable {
             return path
         }
         return "\(home)/bin/agy"
+    }
+
+    private func isExecutableAvailable(at path: String) -> Bool {
+        if let custom = executableExistsProvider {
+            return custom(path)
+        }
+        return FileManager.default.isExecutableFile(atPath: path)
     }
 
     var trustedWorkingDirectory: String {
@@ -66,6 +172,8 @@ final class AgyRunner: @unchecked Sendable {
 
     func buildEnvironment(
         disableAutoUpdate: Bool,
+        disableBrowserLaunch: Bool = true,
+        fallbackProxyURL: String? = nil,
         baseEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String: String] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -78,6 +186,19 @@ final class AgyRunner: @unchecked Sendable {
         }
         if disableAutoUpdate {
             env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        }
+        if disableBrowserLaunch {
+            // `agy` checks SSH session env vars before invoking macOS `open <oauth_url>`,
+            // so setting SSH_CONNECTION suppresses automatic browser launch even on legacy paths.
+            env["SSH_CONNECTION"] = "1"
+            env["NO_BROWSER"] = "1"
+            env["BROWSER"] = "/usr/bin/false"
+        }
+        if let fallbackProxyURL,
+           !fallbackProxyURL.isEmpty,
+           CLIUpdateParser.proxyDictionary(fromEnvironment: env) == nil {
+            env["HTTPS_PROXY"] = fallbackProxyURL
+            env["HTTP_PROXY"] = fallbackProxyURL
         }
         env["HOME"] = home
         env["USER"] = NSUserName()
@@ -344,6 +465,258 @@ final class AgyRunner: @unchecked Sendable {
         }
     }
 
+    // MARK: - Network Preflight & Failure Classification
+
+    static func isReachablePreflightResponse(statusCode: Int, url: URL) -> Bool {
+        if url.path == "/generate_204" {
+            return statusCode == 204
+        }
+        return (200...499).contains(statusCode)
+    }
+
+    static func containsAuthenticationFailure(_ rawText: String) -> Bool {
+        let lower = UsageParser.stripANSI(rawText).lowercased()
+        let markers = [
+            "not logged into",
+            "not logged in",
+            "please sign in",
+            "sign in",
+            "authentication required",
+            "auth_required",
+            "headless_auth_required",
+            "starting oauth",
+            "accounts.google.com",
+            "oauth2/auth",
+            "visit the url to log in",
+            "waiting for authentication",
+            "run 'agy login'",
+            "unauthenticated",
+            "invalid_grant"
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    static func containsNetworkFailure(_ rawText: String) -> Bool {
+        let lower = UsageParser.stripANSI(rawText).lowercased()
+        let markers = [
+            "proxyconnect",
+            "connection refused",
+            "no such host",
+            "network is unreachable",
+            "no route to host",
+            "i/o timeout",
+            "context deadline exceeded",
+            "dial tcp",
+            "tls handshake timeout",
+            "connection reset by peer",
+            "unexpected eof",
+            "could not resolve host",
+            "service unavailable"
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    static func isUnsupportedUsageSubcommand(_ rawText: String) -> Bool {
+        let lower = UsageParser.stripANSI(rawText).lowercased()
+        let markers = [
+            "unknown subcommand",
+            "unknown command",
+            "unknown flag",
+            "flag provided but not defined"
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
+    static func classifyUsageFailure(exitCode: Int32, stdout: String, stderr: String) -> AgyRunnerError? {
+        let combined = [stderr, stdout]
+            .map { UsageParser.stripANSI($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+
+        if containsAuthenticationFailure(combined) {
+            return .authenticationRequired(combined.isEmpty ? nil : String(combined.prefix(200)))
+        }
+        if exitCode != 0 && containsNetworkFailure(combined) {
+            return .networkUnavailable(combined.isEmpty ? nil : String(combined.prefix(200)))
+        }
+        return nil
+    }
+
+    /// PTY fallback is strictly prohibited for authentication, network, timeout, or non-zero exit failures.
+    /// It may only be considered when a non-interactive command exited 0 but returned an unrecognized format.
+    static func shouldAllowPTYFallback(after error: Error) -> Bool {
+        error is UsageParseError
+    }
+
+    private enum PreflightProbeOutcome: Sendable {
+        case reachable
+        case unreachable(String)
+    }
+
+    func checkNetworkConnectivitySync(
+        url: URL = AgyRunner.defaultPreflightURL,
+        baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        primaryTimeout: TimeInterval = AgyRunner.preflightPrimaryTimeout,
+        fallbackTimeout: TimeInterval = AgyRunner.preflightFallbackTimeout
+    ) -> Result<NetworkPreflightRoute, Error> {
+        let envProxy = CLIUpdateParser.proxyDictionary(fromEnvironment: baseEnvironment)
+        let hasExplicitEnvProxy = envProxy != nil
+
+        let primaryResult = performPreflightProbeSync(
+            url: url,
+            proxyDictionary: envProxy,
+            timeout: primaryTimeout
+        )
+        switch primaryResult {
+        case .reachable:
+            return .success(.directOrSystem)
+        case .unreachable(let primaryDetail):
+            if !hasExplicitEnvProxy,
+               let fallbackProxy = CLIUpdateParser.proxyDictionary(fromURLString: Self.localFallbackProxyURLString) {
+                let fallbackResult = performPreflightProbeSync(
+                    url: url,
+                    proxyDictionary: fallbackProxy,
+                    timeout: fallbackTimeout
+                )
+                if case .reachable = fallbackResult {
+                    AppLogger.shared.info(
+                        "Network preflight succeeded via local fallback proxy \(Self.localFallbackProxyURLString)"
+                    )
+                    return .success(.localFallbackProxy(Self.localFallbackProxyURLString))
+                }
+            }
+            return .failure(AgyRunnerError.networkUnavailable(primaryDetail))
+        }
+    }
+
+    private func performPreflightProbeSync(
+        url: URL,
+        proxyDictionary: [AnyHashable: Any]?,
+        timeout: TimeInterval
+    ) -> PreflightProbeOutcome {
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout + 1.0
+        config.httpAdditionalHeaders = [
+            "Cache-Control": "no-cache"
+        ]
+        if let proxyDictionary {
+            config.connectionProxyDictionary = proxyDictionary
+        }
+
+        let delegate = NoRedirectSessionDelegate()
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
+        request.httpMethod = "GET"
+
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = LockedResultBox<PreflightProbeOutcome>()
+
+        let task = session.dataTask(with: request) { _, response, error in
+            defer {
+                session.finishTasksAndInvalidate()
+                semaphore.signal()
+            }
+
+            if let error {
+                box.set(.unreachable(String(error.localizedDescription.prefix(120))))
+                return
+            }
+
+            guard let http = response as? HTTPURLResponse else {
+                box.set(.unreachable("预检响应无效"))
+                return
+            }
+
+            if Self.isReachablePreflightResponse(statusCode: http.statusCode, url: url) {
+                box.set(.reachable)
+            } else {
+                box.set(.unreachable("预检返回 HTTP \(http.statusCode)"))
+            }
+        }
+        task.resume()
+
+        let waitResult = semaphore.wait(timeout: .now() + timeout + 1.5)
+        if waitResult == .timedOut {
+            task.cancel()
+            session.invalidateAndCancel()
+            return .unreachable("预检超时（\(Int(timeout.rounded()))s）")
+        }
+        return box.get() ?? .unreachable("预检未返回结果")
+    }
+
+    private func executeProcess(
+        executable: String,
+        arguments: [String],
+        workingDirectory: String,
+        environment: [String: String],
+        timeout: TimeInterval
+    ) throws -> ProcessResult {
+        if let custom = processExecutorHandler {
+            return try custom(executable, arguments, workingDirectory, environment, timeout)
+        }
+        return try runProcessInGroup(
+            executable: executable,
+            arguments: arguments,
+            workingDirectory: workingDirectory,
+            environment: environment,
+            timeout: timeout
+        )
+    }
+
+    private func executePTY(
+        executable: String,
+        workingDirectory: String,
+        environment: [String: String],
+        timeout: TimeInterval
+    ) throws -> String {
+        if let custom = ptyExecutorHandler {
+            return try custom(executable, workingDirectory, environment, timeout)
+        }
+        return try runInteractiveUsageViaPTY(
+            executable: executable,
+            workingDirectory: workingDirectory,
+            environment: environment,
+            timeout: timeout
+        )
+    }
+
+    private func parseUsageProcessResult(_ result: ProcessResult) throws -> UsageSnapshot {
+        if result.exitCode != 0 {
+            if let classified = Self.classifyUsageFailure(
+                exitCode: result.exitCode,
+                stdout: result.stdout,
+                stderr: result.stderr
+            ) {
+                throw classified
+            }
+            let detail = [result.stderr, result.stdout]
+                .map { UsageParser.stripANSI($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            throw AgyRunnerError.nonZeroExit(result.exitCode, detail)
+        }
+
+        let primaryOutput = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? result.stderr
+            : result.stdout
+
+        do {
+            return try UsageParser.parse(primaryOutput, now: Date())
+        } catch {
+            if let classified = Self.classifyUsageFailure(
+                exitCode: result.exitCode,
+                stdout: result.stdout,
+                stderr: result.stderr
+            ) {
+                throw classified
+            }
+            throw error
+        }
+    }
+
     func fetchUsage(completion: @escaping @Sendable (Result<UsageSnapshot, Error>) -> Void) {
         stateLock.lock()
         if _isRunning {
@@ -365,40 +738,98 @@ final class AgyRunner: @unchecked Sendable {
 
             let start = Date()
             let path = self.agyPath
-            guard FileManager.default.isExecutableFile(atPath: path) else {
+            guard self.isExecutableAvailable(at: path) else {
                 let err = AgyRunnerError.binaryNotFound(path)
                 AppLogger.shared.error(err.localizedDescription)
                 completion(.failure(err))
                 return
             }
 
-            let brainBaseline = BrainCleanup.snapshotDirectoryNames()
+            // 1. Lightweight network preflight BEFORE spawning `agy` so offline boot/wake never triggers CLI OAuth.
+            let preflightResult: Result<NetworkPreflightRoute, Error>
+            if let customPreflight = self.networkPreflightHandler {
+                preflightResult = customPreflight()
+            } else {
+                preflightResult = self.checkNetworkConnectivitySync()
+            }
+
+            let preflightRoute: NetworkPreflightRoute
+            switch preflightResult {
+            case .success(let route):
+                preflightRoute = route
+            case .failure(let error):
+                let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
+                let runnerErr: Error
+                if case AgyRunnerError.networkUnavailable(let detail) = error {
+                    AppLogger.shared.warn(
+                        "Skipped agy usage fetch because network preflight failed in \(elapsedMs)ms: \(detail ?? "unreachable")"
+                    )
+                    runnerErr = error
+                } else {
+                    AppLogger.shared.warn(
+                        "Skipped agy usage fetch because network preflight failed in \(elapsedMs)ms: \(error.localizedDescription)"
+                    )
+                    runnerErr = AgyRunnerError.networkUnavailable(error.localizedDescription)
+                }
+                completion(.failure(runnerErr))
+                return
+            }
+
+            let brainBaseline = self.enableBrainCleanup ? BrainCleanup.snapshotDirectoryNames() : []
             defer {
-                let removed = BrainCleanup.cleanupUsageOnlyDirectories(baseline: brainBaseline)
-                if !removed.isEmpty {
-                    AppLogger.shared.info("Cleaned temporary /usage brain directories: \(removed.joined(separator: ", "))")
+                if self.enableBrainCleanup {
+                    let removed = BrainCleanup.cleanupUsageOnlyDirectories(baseline: brainBaseline)
+                    if !removed.isEmpty {
+                        AppLogger.shared.info("Cleaned temporary /usage brain directories: \(removed.joined(separator: ", "))")
+                    }
                 }
             }
 
-            // Primary: official non-persisting JSON print mode (`agy -p "/usage" --output-format json`)
+            let usageEnv = self.buildEnvironment(
+                disableAutoUpdate: true,
+                disableBrowserLaunch: true,
+                fallbackProxyURL: preflightRoute.fallbackProxyURL
+            )
+
+            // 2. Primary: lightweight non-conversation subcommand (`agy usage --json`),
+            // which preserves exact `remaining_fraction` precision and never starts OAuth browser login.
+            var lastError: Error
             do {
-                let result = try self.runProcessInGroup(
+                let result = try self.executeProcess(
                     executable: path,
-                    arguments: ["-p", "/usage", "--output-format", "json", "--print-timeout", "18s"],
+                    arguments: ["usage", "--json"],
                     workingDirectory: self.trustedWorkingDirectory,
-                    environment: self.buildEnvironment(disableAutoUpdate: true),
+                    environment: usageEnv,
                     timeout: 20.0
                 )
 
                 let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
-                if result.exitCode != 0 {
-                    AppLogger.shared.warn("agy -p json exited with \(result.exitCode) in \(elapsedMs)ms; attempting fallback parse or PTY")
+                let combinedRaw = [result.stderr, result.stdout].joined(separator: "\n")
+
+                if result.exitCode != 0 && Self.isUnsupportedUsageSubcommand(combinedRaw) {
+                    AppLogger.shared.info("agy usage subcommand unavailable; retrying legacy -p \"/usage\" --output-format json")
+                    let legacyResult = try self.executeProcess(
+                        executable: path,
+                        arguments: ["-p", "/usage", "--output-format", "json", "--print-timeout", "18s"],
+                        workingDirectory: self.trustedWorkingDirectory,
+                        environment: usageEnv,
+                        timeout: 20.0
+                    )
+                    let snapshot = try self.parseUsageProcessResult(legacyResult)
+                    let totalMs = Int(Date().timeIntervalSince(start) * 1000)
+                    AppLogger.shared.info(
+                        "Fetched usage via legacy -p json mode in \(totalMs)ms: "
+                        + "gemini5h=\(UsageFormatter.formatPercent(snapshot.gemini5h?.remainingPercent, decimals: 2)) "
+                        + "geminiWeekly=\(UsageFormatter.formatPercent(snapshot.geminiWeekly?.remainingPercent, decimals: 2)) "
+                        + "claudeWeekly=\(UsageFormatter.formatPercent(snapshot.claudeWeekly?.remainingPercent, decimals: 2))"
+                    )
+                    completion(.success(snapshot))
+                    return
                 }
 
-                let combined = result.stdout.isEmpty ? result.stderr : result.stdout
-                let snapshot = try UsageParser.parse(combined, now: Date())
+                let snapshot = try self.parseUsageProcessResult(result)
                 AppLogger.shared.info(
-                    "Fetched usage via json mode in \(elapsedMs)ms: "
+                    "Fetched usage via `agy usage --json` in \(elapsedMs)ms: "
                     + "gemini5h=\(UsageFormatter.formatPercent(snapshot.gemini5h?.remainingPercent, decimals: 2)) "
                     + "geminiWeekly=\(UsageFormatter.formatPercent(snapshot.geminiWeekly?.remainingPercent, decimals: 2)) "
                     + "claudeWeekly=\(UsageFormatter.formatPercent(snapshot.claudeWeekly?.remainingPercent, decimals: 2))"
@@ -406,17 +837,33 @@ final class AgyRunner: @unchecked Sendable {
                 completion(.success(snapshot))
                 return
             } catch {
-                AppLogger.shared.warn("Primary agy json fetch failed: \(error.localizedDescription). Trying PTY fallback.")
+                lastError = error
             }
 
-            // Fallback: interactive PTY `/usage`
+            // 3. Strictly guard PTY fallback: NEVER launch interactive PTY on auth, network, timeout, or non-zero exit.
+            guard Self.shouldAllowPTYFallback(after: lastError) else {
+                let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
+                AppLogger.shared.warn(
+                    "Usage fetch stopped without PTY fallback after \(elapsedMs)ms: \(lastError.localizedDescription)"
+                )
+                completion(.failure(lastError))
+                return
+            }
+
+            AppLogger.shared.warn("Primary usage output unparseable (\(lastError.localizedDescription)); trying guarded PTY fallback.")
             do {
-                let rawPTY = try self.runInteractiveUsageViaPTY(
+                let rawPTY = try self.executePTY(
                     executable: path,
                     workingDirectory: self.trustedWorkingDirectory,
-                    environment: self.buildEnvironment(disableAutoUpdate: true),
+                    environment: usageEnv,
                     timeout: 20.0
                 )
+                if Self.containsAuthenticationFailure(rawPTY) {
+                    let err = AgyRunnerError.authenticationRequired(nil)
+                    AppLogger.shared.warn("Aborted PTY usage fallback due to authentication prompt")
+                    completion(.failure(err))
+                    return
+                }
                 let snapshot = try UsageParser.parse(rawPTY, now: Date())
                 let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
                 AppLogger.shared.info(
@@ -434,12 +881,6 @@ final class AgyRunner: @unchecked Sendable {
     }
 
     // MARK: - Process Group Execution (Zero Zombie Guarantee)
-
-    private struct ProcessResult {
-        let exitCode: Int32
-        let stdout: String
-        let stderr: String
-    }
 
     private func runProcessInGroup(
         executable: String,
@@ -636,6 +1077,9 @@ final class AgyRunner: @unchecked Sendable {
                 captured.append(buffer, count: n)
                 if let text = String(data: captured, encoding: .utf8) {
                     let clean = UsageParser.stripANSI(text)
+                    if Self.containsAuthenticationFailure(clean) {
+                        throw AgyRunnerError.authenticationRequired(nil)
+                    }
                     if sentCommand && clean.contains("Limit Remaining") && clean.contains("Gemini") {
                         if sawQuotaAt == nil {
                             sawQuotaAt = Date()

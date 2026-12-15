@@ -8,7 +8,7 @@
 - **Touch Bar & 菜单栏双端联动**：Touch Bar Control Strip 右侧常驻 `55.5 × 30.0 pt` 双行紧凑胶囊 + 展开详情条（含系统唤醒 / 屏幕解锁 / ControlStrip 重启自动重注册加固），顶部菜单栏实时显示当前首位分组图标与剩余用量。
 - **可扩展多 Provider 分组架构**：基于 `UsageProvider` 协议与 `ProviderRegistry` 注册中心，每个 Provider 独立管理取数逻辑、CLI 版本/更新检测、专属弹窗内容区及摘要渲染；支持原生横向拖拽排序并持久化，**Touch Bar 与菜单栏始终由排在第 1 位的分组驱动**。当前默认启用 `Antigravity` 分组。
 - **远端只读检查更新 + 手动立即更新**：通过只读查询 `agy` 官方远端版本清单（SemVer 对比，支持环境变量代理）判断是否有新版本，检查阶段绝不自动下载或安装；确认有新版后展示高亮「立即更新」按钮，点击后才手动执行 `agy update`。
-- **无污染取数 & 休眠暂停**：优先调用 `~/bin/agy -p "/usage" --output-format json`（自动清理仅含 `/usage` 的临时 `~/.gemini/antigravity-cli/brain/` 目录），内置 PTY 兜底、20s 进程组超时回收与锁屏/休眠自动暂停。
+- **无污染取数 & 休眠暂停**：开机启动后延迟 90 秒再首次拉取，拉取前先执行短超时网络连通性预检（支持系统代理与本地 `127.0.0.1:7890` 回退），优先调用轻量非会话命令 `agy usage --json` 并注入浏览器抑制环境（严禁后台弹出 Chrome OAuth 授权，鉴权/网络/超时失败绝不进入 PTY 兜底），配合 20s 进程组超时回收与锁屏/休眠自动暂停。
 
 ## 目录结构
 
@@ -35,21 +35,7 @@ neon-bar/
 # 运行单元测试
 mkdir -p build
 swiftc -framework AppKit -framework Foundation -framework QuartzCore \
-  Sources/Core/UsageModels.swift \
-  Sources/Core/Theme.swift \
-  Sources/Core/Logger.swift \
-  Sources/UI/IconStore.swift \
-  Sources/UI/GradientProgressBar.swift \
-  Sources/UI/ProviderGroupBar.swift \
-  Sources/UI/FloatingMenuPanel.swift \
-  Sources/Providers/UsageProvider.swift \
-  Sources/Providers/ProviderRegistry.swift \
-  Sources/Providers/Antigravity/UsageParser.swift \
-  Sources/Providers/Antigravity/BrainCleanup.swift \
-  Sources/Providers/Antigravity/UpdateManager.swift \
-  Sources/Providers/Antigravity/AgyRunner.swift \
-  Sources/Providers/Antigravity/AntigravityContentViewController.swift \
-  Sources/Providers/Antigravity/AntigravityProvider.swift \
+  $(find Sources -type f -name '*.swift' ! -name 'main.swift' ! -name 'AppDelegate.swift' | sort) \
   Tests/NeonBarTests.swift \
   -o build/NeonBarTests && ./build/NeonBarTests
 
